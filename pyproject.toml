@@ -1,0 +1,104 @@
+[project]
+name = "cheap-ocr"
+version = "0.1.0"
+description = "Cheap, fast single-GPU PDF OCR (PP-DocLayoutV3 + GLM-OCR via vLLM)"
+readme = "README.md"
+requires-python = ">=3.12"
+license = { text = "Apache-2.0" }
+authors = [{ name = "cheap-ocr contributors" }]
+dependencies = [
+    "aiohttp>=3.13.0",
+    "numpy>=1.26.0",
+    "opencv-python-headless>=4.10.0",
+    "pillow>=10.0.0",
+    "pypdfium2>=4.30.0",
+]
+
+[project.optional-dependencies]
+# The GPU inference stack. vLLM pulls a compatible torch, so it is not pinned
+# here separately. Install this for any real OCR run. vLLM is Linux/GPU-only, so
+# it carries a platform marker to keep the project lockable on macOS dev machines.
+gpu = [
+    "accelerate>=1.13.0",
+    "huggingface-hub>=0.27.0",
+    "sentencepiece>=0.2.0",
+    "transformers>=5.3.0",
+    "vllm==0.21.0 ; sys_platform == 'linux'",
+]
+# Fast FP16 layout via the ONNX Runtime TensorRT execution provider (default
+# layout backend). Falls back to the PyTorch detector if unavailable. The GPU
+# runtimes are Linux-only wheels, hence the platform markers.
+trt = [
+    "onnx>=1.17.0",
+    "onnxruntime-gpu>=1.20.0 ; sys_platform == 'linux'",
+    "tensorrt>=10.0.0,<11 ; sys_platform == 'linux'",
+]
+modal = ["modal>=1.5.0"]
+runpod = ["runpod>=1.6.0"]
+azure = [
+    "adlfs>=2026.5.0",
+    "azure-identity>=1.25.3",
+    "azure-storage-blob>=12.30.0",
+    "fsspec>=2026.6.0",
+]
+s3 = [
+    "fsspec>=2026.6.0",
+    "s3fs>=2026.6.0",
+]
+gcs = [
+    "fsspec>=2026.6.0",
+    "gcsfs>=2026.6.0",
+]
+pymupdf = ["pymupdf>=1.27.2.3"]
+
+[dependency-groups]
+dev = [
+    "pyright>=1.1.410",
+    "ruff>=0.15.17",
+]
+
+[project.scripts]
+cheap-ocr = "cheap_ocr.cli:main"
+
+[build-system]
+requires = ["hatchling>=1.30.1"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/cheap_ocr"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py312"
+include = ["pyproject.toml", "src/**/*.py"]
+
+[tool.ruff.lint]
+select = [
+    "E",   # pycodestyle errors
+    "W",   # pycodestyle warnings
+    "F",   # pyflakes
+    "I",   # isort
+    "B",   # flake8-bugbear
+    "C4",  # flake8-comprehensions
+    "UP",  # pyupgrade
+    "D",   # docstrings
+]
+ignore = [
+    "D100", # Ok to not have docstring for public modules
+    "D104", # Ok to not have docstring for public package
+    "D401", # First line of docstring in imperative mode
+]
+isort = { combine-as-imports = true, known-first-party = ["cheap_ocr"] }
+
+[tool.ruff.lint.pydocstyle]
+convention = "google"
+
+[tool.pyright]
+include = ["src"]
+exclude = ["**/__pycache__"]
+venvPath = "."
+venv = ".venv"
+pythonVersion = "3.12"
+typeCheckingMode = "strict"
+reportMissingTypeStubs = false
+reportMissingImports = false
