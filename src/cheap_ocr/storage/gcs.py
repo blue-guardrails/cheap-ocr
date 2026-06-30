@@ -1,6 +1,6 @@
 """Google Cloud Storage adapter."""
 
-from .fsspec import FsspecStorage
+from cheap_ocr.storage.fsspec import FsspecStorage
 
 
 class GcsStorage(FsspecStorage):

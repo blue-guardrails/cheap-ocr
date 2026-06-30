@@ -4,13 +4,11 @@ from pathlib import PurePosixPath
 from typing import Any, Protocol
 from urllib.parse import urlparse
 
-from ..config import OcrConfig
-from ..stats import sanitize_layout_json
-from ..types import DocumentInput, OutputPaths
+from cheap_ocr.core.models import DocumentInput
 
 
 class Storage(Protocol):
-    """Small storage interface used by the local Modal controller."""
+    """Small storage interface used by provider-neutral workflows."""
 
     def list_pdfs(self, source: str) -> list[DocumentInput]:
         """List PDF inputs below ``source``."""
@@ -20,8 +18,20 @@ class Storage(Protocol):
         """Read an object as bytes."""
         ...
 
+    def write_bytes(self, uri: str, data: bytes) -> None:
+        """Write raw bytes."""
+        ...
+
+    def list_files(self, prefix: str) -> list[str]:
+        """List the URIs of all files below a prefix (recursively)."""
+        ...
+
     def write_text(self, uri: str, content: str) -> None:
         """Write UTF-8 text."""
+        ...
+
+    def read_json(self, uri: str) -> Any:
+        """Read a JSON payload."""
         ...
 
     def write_json(self, uri: str, payload: Any) -> None:
@@ -42,55 +52,22 @@ def resolve_storage(uri: str) -> Storage:
     parsed = urlparse(str(uri))
     scheme = parsed.scheme.lower()
     if scheme in {"", "file"}:
-        from .local import LocalStorage
+        from cheap_ocr.storage.local import LocalStorage
 
         return LocalStorage()
     if scheme in {"az", "abfs", "abfss"}:
-        from .azure import AzureStorage
+        from cheap_ocr.storage.azure import AzureStorage
 
         return AzureStorage()
     if scheme == "s3":
-        from .s3 import S3Storage
+        from cheap_ocr.storage.s3 import S3Storage
 
         return S3Storage()
     if scheme in {"gs", "gcs"}:
-        from .gcs import GcsStorage
+        from cheap_ocr.storage.gcs import GcsStorage
 
         return GcsStorage()
     raise ValueError(f"Unsupported storage URI scheme: {scheme or 'local'}")
-
-
-def output_paths_for_document(target: str, document: DocumentInput, config: OcrConfig) -> OutputPaths:
-    """Build output paths for one document under a target root."""
-    storage = resolve_storage(target)
-    stem = document.output_stem
-    markdown = storage.join(target, f"{stem}.md") if config.output_markdown else None
-    layout_json = storage.join(target, f"{stem}.json") if config.output_json else None
-    stats = storage.join(target, f"{stem}.stats.json")
-    return OutputPaths(markdown=markdown, json=layout_json, stats=stats)
-
-
-def write_result_outputs(
-    *,
-    target: str,
-    document: DocumentInput,
-    result: dict[str, Any],
-    stats: dict[str, Any],
-    config: OcrConfig,
-) -> OutputPaths:
-    """Write Markdown, JSON, and stats outputs for one successful document."""
-    storage = resolve_storage(target)
-    paths = output_paths_for_document(target, document, config)
-
-    if paths.markdown is not None:
-        markdown = result.get("markdown_result")
-        storage.write_text(paths.markdown, markdown if isinstance(markdown, str) else "")
-
-    if paths.json is not None:
-        storage.write_json(paths.json, sanitize_layout_json(result.get("json_result")))
-
-    storage.write_json(paths.stats, stats)
-    return paths
 
 
 def normalize_relative_path(path: str) -> str:

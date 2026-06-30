@@ -6,8 +6,8 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import unquote, urlparse
 
-from ..types import DocumentInput
-from .base import normalize_relative_path
+from cheap_ocr.core.models import DocumentInput
+from cheap_ocr.storage.base import normalize_relative_path
 
 
 class LocalStorage:
@@ -40,11 +40,30 @@ class LocalStorage:
         """Read a local file as bytes."""
         return _local_path(uri).read_bytes()
 
+    def write_bytes(self, uri: str, data: bytes) -> None:
+        """Write raw bytes to a local file."""
+        path = _local_path(uri)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+
+    def list_files(self, prefix: str) -> list[str]:
+        """List all files below a local prefix (recursively)."""
+        root = _local_path(prefix)
+        if root.is_file():
+            return [str(root)]
+        if not root.exists():
+            return []
+        return sorted(str(path) for path in root.rglob("*") if path.is_file())
+
     def write_text(self, uri: str, content: str) -> None:
         """Write UTF-8 text to a local file."""
         path = _local_path(uri)
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(content, encoding="utf-8")
+
+    def read_json(self, uri: str) -> Any:
+        """Read a JSON payload from a local file."""
+        return json.loads(self.read_bytes(uri).decode("utf-8"))
 
     def write_json(self, uri: str, payload: Any) -> None:
         """Write a JSON payload to a local file."""
