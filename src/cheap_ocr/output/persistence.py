@@ -6,8 +6,8 @@ from typing import Any, cast
 
 from cheap_ocr.config import OcrConfig
 from cheap_ocr.core.models import DocumentInput, OutputPaths, ProcessedDoc
-from cheap_ocr.output.stats import sanitize_layout_json
-from cheap_ocr.storage.base import Storage
+from cheap_ocr.output.stats import public_stats, sanitize_layout_json
+from cheap_ocr.storage.base import Storage, normalize_relative_path
 
 logger = logging.getLogger(__name__)
 
@@ -19,10 +19,15 @@ def output_paths_for_document(
     config: OcrConfig,
 ) -> OutputPaths:
     """Return the expected output paths for one document."""
-    stem = document.output_stem
-    markdown = storage.join(target, f"{stem}.md") if config.output_markdown else None
-    layout_json = storage.join(target, f"{stem}.json") if config.output_json else None
-    stats = storage.join(target, f"{stem}.stats.json")
+    return output_paths_for_stem(storage, target, document.output_stem, config)
+
+
+def output_paths_for_stem(storage: Storage, target: str, output_stem: str, config: OcrConfig) -> OutputPaths:
+    """Return output paths below one directory named after the document stem."""
+    document_dir = storage.join(target, normalize_relative_path(output_stem) or "document")
+    markdown = storage.join(document_dir, "content.md") if config.output_markdown else None
+    layout_json = storage.join(document_dir, "layout.json") if config.output_json else None
+    stats = storage.join(document_dir, "stats.json")
     return OutputPaths(markdown=markdown, json=layout_json, stats=stats)
 
 
@@ -65,7 +70,7 @@ def document_payload(processed: ProcessedDoc) -> dict[str, Any]:
         "output_stem": processed.document.output_stem,
         "markdown": result.markdown_result if result is not None else "",
         "json": sanitize_layout_json(result.json_result if result is not None else []),
-        "stats": processed.stats,
+        "stats": public_stats(processed.stats),
     }
 
 

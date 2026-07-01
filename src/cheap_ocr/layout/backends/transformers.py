@@ -281,9 +281,25 @@ class LayoutDetector:
         self.settings = settings
         self.batch_size = max(1, int(settings.layout_batch_size))
         self.device = self._resolve_device(settings.layout_device)
+        if settings.layout_device.startswith("cuda") and not self.device.startswith("cuda"):
+            raise RuntimeError(
+                f"Transformers layout backend requested CUDA device {settings.layout_device!r}, "
+                "but torch.cuda.is_available() is false"
+            )
         self.image_processor = PPDocLayoutV3ImageProcessor.from_pretrained(settings.layout_model)
         self.model = PPDocLayoutV3ForObjectDetection.from_pretrained(settings.layout_model)
         self.model.eval().to(self.device)
+        model_device = str(next(self.model.parameters()).device)
+        if self.device.startswith("cuda") and not model_device.startswith("cuda"):
+            raise RuntimeError(
+                f"Transformers layout backend expected model on CUDA device {self.device!r}, got {model_device!r}"
+            )
+        self.active_device = model_device
+        logger.info(
+            "transformers_layout_detector_ready requested_device=%s active_device=%s",
+            settings.layout_device,
+            model_device,
+        )
         self.id2label = self._id2label(getattr(self.model.config, "id2label", None))
         self._patch_empty_polygon_crash()
 
@@ -331,48 +347,10 @@ class LayoutDetector:
 
         self.image_processor._extract_polygon_points_by_masks = safe_extract
 
-    def _empty_detection_result(self) -> dict[str, Any]:
-        return {
-            "scores": torch.tensor([], device=self.device),
-            "labels": torch.tensor([], dtype=torch.long, device=self.device),
-            "boxes": torch.tensor([], device=self.device).reshape(0, 4),
-            "order_seq": torch.tensor([], dtype=torch.long, device=self.device),
-        }
-
-    def _run_detection_single_image(self, image: Any, threshold: float) -> dict[str, Any]:
-        inputs = self.image_processor(images=[image], return_tensors="pt")
-        inputs = {key: value.to(self.device) for key, value in inputs.items()}
-        with torch.inference_mode():
-            outputs = self.model(**inputs)
-        target_size = torch.tensor([image.size[::-1]], device=self.device)
-        return self.image_processor.post_process_object_detection(
-            outputs, threshold=threshold, target_sizes=target_size
-        )[0]
-
     def _post_process_threshold(self) -> float:
         if not self.settings.layout_threshold_by_class:
             return float(self.settings.layout_threshold)
         return min(float(self.settings.layout_threshold), min(self.settings.layout_threshold_by_class.values()))
-
-    def _post_process_chunk(
-        self, images: list[Any], outputs: Any, target_sizes: Any, threshold: float
-    ) -> list[dict[str, Any]]:
-        try:
-            return self.image_processor.post_process_object_detection(
-                outputs,
-                threshold=threshold,
-                target_sizes=target_sizes,
-            )
-        except Exception as exc:
-            logger.warning("layout_postprocess_failed retrying_single_image error=%s: %s", type(exc).__name__, exc)
-        raw_results: list[dict[str, Any]] = []
-        for image in images:
-            try:
-                raw_results.append(self._run_detection_single_image(image, threshold))
-            except Exception as exc:
-                logger.warning("layout_single_image_postprocess_failed error=%s: %s", type(exc).__name__, exc)
-                raw_results.append(self._empty_detection_result())
-        return raw_results
 
     def detect_pages(self, pages: list[Page]) -> dict[int, list[Region]]:
         """Detect layout regions for rendered PDF pages."""
@@ -388,7 +366,11 @@ class LayoutDetector:
                 outputs = self.model(**inputs)
             target_sizes = torch.tensor([image.size[::-1] for image in chunk_images], device=self.device)
             post_process_threshold = self._post_process_threshold()
-            raw_results = self._post_process_chunk(chunk_images, outputs, target_sizes, post_process_threshold)
+            raw_results = self.image_processor.post_process_object_detection(
+                outputs,
+                threshold=post_process_threshold,
+                target_sizes=target_sizes
+            )
             raw_results = _apply_per_class_threshold(
                 raw_results,
                 self.id2label,

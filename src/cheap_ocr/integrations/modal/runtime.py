@@ -89,6 +89,27 @@ _COMMON_ENV = {
     "PYTHONPATH": "/root/app",
     "CHEAP_OCR_MODAL_SECRET_NAMES": ",".join(_secret_names),
 }
+_RUNTIME_ENV = {
+    "CHEAP_OCR_MODEL": os.environ.get("CHEAP_OCR_MODEL", "zai-org/GLM-OCR"),
+    "CHEAP_OCR_MODEL_REVISION": os.environ.get("CHEAP_OCR_MODEL_REVISION", ""),
+    "CHEAP_OCR_SERVED_NAME": os.environ.get("CHEAP_OCR_SERVED_NAME", "glm-ocr"),
+    "CHEAP_OCR_GPU_MEMORY_UTILIZATION": os.environ.get("CHEAP_OCR_GPU_MEMORY_UTILIZATION", "0.60"),
+    "CHEAP_OCR_MAX_MODEL_LEN": os.environ.get("CHEAP_OCR_MAX_MODEL_LEN", "8192"),
+    "CHEAP_OCR_MAX_NUM_SEQS": os.environ.get("CHEAP_OCR_MAX_NUM_SEQS", "1024"),
+    "CHEAP_OCR_MAX_NUM_BATCHED_TOKENS": os.environ.get("CHEAP_OCR_MAX_NUM_BATCHED_TOKENS", "16384"),
+    "CHEAP_OCR_API_SERVER_COUNT": os.environ.get("CHEAP_OCR_API_SERVER_COUNT", "4"),
+    "CHEAP_OCR_ENFORCE_EAGER": os.environ.get("CHEAP_OCR_ENFORCE_EAGER", "0"),
+    "CHEAP_OCR_SPECULATIVE_CONFIG": VLLM_SPECULATIVE_CONFIG,
+    "CHEAP_OCR_VLLM_EXTRA_ARGS": os.environ.get("CHEAP_OCR_VLLM_EXTRA_ARGS", ""),
+    "CHEAP_OCR_LAYOUT_BATCH_SIZE": os.environ.get("CHEAP_OCR_LAYOUT_BATCH_SIZE", "4"),
+    "CHEAP_OCR_LAYOUT_BACKEND": os.environ.get("CHEAP_OCR_LAYOUT_BACKEND", "onnx"),
+    "CHEAP_OCR_TRT_LAYOUT_CACHE": os.environ.get("CHEAP_OCR_TRT_LAYOUT_CACHE", "/root/.cache/vllm/trt_layout"),
+    "CHEAP_OCR_TRT_BUILDER_OPT_LEVEL": os.environ.get(
+        "CHEAP_OCR_TRT_BUILDER_OPT_LEVEL", os.environ.get("CHEAP_OCR_TRT_OPT_LEVEL", "1")
+    ),
+    "CHEAP_OCR_CROP_ENCODE_WORKERS": os.environ.get("CHEAP_OCR_CROP_ENCODE_WORKERS", "8"),
+    "VLLM_MEDIA_LOADING_THREAD_COUNT": os.environ.get("VLLM_MEDIA_LOADING_THREAD_COUNT", "8"),
+}
 
 image = (
     modal.Image.from_registry("nvidia/cuda:12.9.0-devel-ubuntu22.04", add_python="3.12")
@@ -108,14 +129,7 @@ image = (
             **_COMMON_ENV,
             "HF_XET_HIGH_PERFORMANCE": "1",
             "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True",
-            "VLLM_MEDIA_LOADING_THREAD_COUNT": os.environ.get("VLLM_MEDIA_LOADING_THREAD_COUNT", "8"),
-            "CHEAP_OCR_CROP_ENCODE_WORKERS": os.environ.get("CHEAP_OCR_CROP_ENCODE_WORKERS", "8"),
-            # Bake the locally-resolved speculative config into the container so the
-            # documented CHEAP_OCR_SPECULATIVE_CONFIG override actually reaches the
-            # serve command (set it to "" to disable MTP). The container re-reads this
-            # key on import; without baking it, the container would only ever see the
-            # module default.
-            "CHEAP_OCR_SPECULATIVE_CONFIG": VLLM_SPECULATIVE_CONFIG,
+            **_RUNTIME_ENV,
         }
     )
     .add_local_dir(str(PACKAGE_DIR), remote_path=REMOTE_PACKAGE_ROOT)

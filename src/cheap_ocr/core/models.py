@@ -28,17 +28,6 @@ class Page:
     image: "Image.Image"
 
 
-@dataclass(frozen=True, slots=True)
-class PagePayload:
-    """Serializable rendered page payload for provider RPC boundaries."""
-
-    page_index: int
-    width: int
-    height: int
-    image_format: str
-    data: bytes
-
-
 @dataclass(slots=True, frozen=True)
 class Region:
     """Detected document region to OCR, skip, or format."""

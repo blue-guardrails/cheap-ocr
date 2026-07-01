@@ -125,15 +125,14 @@ def modal(
             "The `modal` CLI is not installed. Install the Modal extra: pip install 'cheap-ocr[modal]'."
         )
 
-    _ = remote  # Kept for CLI compatibility; both entrypoints use the batched all-worker path.
-    entrypoint = "run_cloud" if detach else "run"
+    _ = remote  # Kept for CLI compatibility; the entrypoint always uses the batched all-worker path.
     command = ["modal", "run"]
     if detach:
         # Modal's own detach flag must appear before FUNC_REF; the later
         # `--detach` is the cheap-ocr entrypoint flag that submits the
         # non-preemptible cloud supervisor and returns immediately.
         command.append("--detach")
-    command += ["-m", f"cheap_ocr.integrations.modal.app::{entrypoint}"]
+    command += ["-m", "cheap_ocr.integrations.modal.app::run"]
     command += ["--source", source, "--target", target]
     if force:
         command.append("--force")

@@ -17,25 +17,26 @@ import faulthandler
 import logging
 import subprocess
 import time
-from typing import Any, cast
+from typing import Any
 
 import aiohttp
 
 from cheap_ocr.config import OcrConfig
 from cheap_ocr.config.env import LAYOUT_BATCH_SIZE, SERVED_MODEL_NAME, VLLM_HEALTH_TIMEOUT
 from cheap_ocr.config.workflow import WorkflowSettings
-from cheap_ocr.core.models import DocumentInput, Page, PdfInput, PreparedRegion, ProcessedDoc, RecognizedRegion, Region
+from cheap_ocr.core.models import DocumentInput, PdfInput, ProcessedDoc
 from cheap_ocr.documents.renderer import RenderEngine
 from cheap_ocr.layout.service import LayoutEngine
 from cheap_ocr.ocr.client import VllmOcrClient
 from cheap_ocr.ocr.vllm_server import base_url, start_vllm_server, stop_vllm_server, wait_for_health
 from cheap_ocr.output.persistence import document_payload, write_outputs
-from cheap_ocr.output.stats import add_processing_throughput, build_run_summary
+from cheap_ocr.output.stats import add_write_duration
 from cheap_ocr.storage import resolve_storage
 from cheap_ocr.storage.base import Storage
 from cheap_ocr.storage.local import LocalStorage
 from cheap_ocr.workflow.orchestrator import SingleGpuOrchestrator
-from cheap_ocr.workflow.planning import BatchPolicy, plan_document_batches, select_active_documents
+from cheap_ocr.workflow.planning import BatchPolicy, DocumentBatch, select_active_documents
+from cheap_ocr.workflow.supervisor import batch_summary, failed_batch_stats, summary_results, supervise_batches
 
 # Dump native + Python tracebacks for all threads on a fatal signal (e.g. a
 # SIGSEGV from a CUDA fault), which otherwise leaves no Python traceback.
@@ -55,17 +56,30 @@ class OcrEngine:
 
     def start(self) -> None:
         """Load the layout model, then start and warm the vLLM OCR server."""
+        startup_started = time.perf_counter()
         self.render_engine = RenderEngine()
         layout_settings = WorkflowSettings(layout_device="cuda", layout_batch_size=LAYOUT_BATCH_SIZE)
         logger.info("loading_layout_detector")
+        layout_load_started = time.perf_counter()
         self.layout_engine = LayoutEngine(layout_settings)
+        logger.info("layout_detector_loaded seconds=%.3f", time.perf_counter() - layout_load_started)
+        layout_warmup_started = time.perf_counter()
         self.layout_engine.warmup()
-        logger.info("layout_ready backend=%s", self.layout_engine.backend)
+        logger.info(
+            "layout_ready backend=%s warmup_seconds=%.3f",
+            self.layout_engine.backend,
+            time.perf_counter() - layout_warmup_started,
+        )
 
         logger.info("starting_vllm_ocr_server")
+        vllm_startup_started = time.perf_counter()
         self.vllm_process = start_vllm_server()
         wait_for_health(self.vllm_process, timeout=VLLM_HEALTH_TIMEOUT)
-        logger.info("gpu_worker_ready")
+        logger.info(
+            "gpu_worker_ready vllm_startup_seconds=%.3f startup_seconds=%.3f",
+            time.perf_counter() - vllm_startup_started,
+            time.perf_counter() - startup_started,
+        )
 
     async def process_pdfs(
         self,
@@ -165,28 +179,18 @@ class OcrEngine:
         ``source`` and ``target`` are local paths or cloud URIs (``s3://``,
         ``gs://``, ``az://``); the matching storage backend is resolved for each.
         """
-        cfg = config
         policy = batch_policy or BatchPolicy()
         source_storage = resolve_storage(source)
         target_storage = resolve_storage(target)
         documents = source_storage.list_pdfs(source)
-        active, _counts = select_active_documents(target_storage, target, documents, cfg, limit)
-        batches = plan_document_batches(active, policy)
-        run_started = asyncio.get_running_loop().time()
-        results: list[dict[str, Any]] = []
-        batch_items: list[dict[str, Any]] = []
+        active, counts = select_active_documents(target_storage, target, documents, config, limit)
 
-        for batch in batches:
-            logger.info(
-                "process_cloud_batch_start batch_id=%s documents=%d bytes_estimate=%s pages_estimate=%s",
-                batch.batch_id,
-                len(batch.documents),
-                batch.bytes_estimate,
-                batch.pages_estimate,
-            )
+        async def run_batch_fn(
+            batch_documents: list[DocumentInput], batch: DocumentBatch
+        ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
             response = await self.process_document_batch(
-                documents=batch.documents,
-                config=cfg,
+                documents=batch_documents,
+                config=config,
                 source=source,
                 target=target,
                 skip_existing=True,
@@ -194,59 +198,33 @@ class OcrEngine:
                 write_outputs_in_worker=True,
                 return_outputs=False,
             )
-            summary_obj: object = response.get("summary", {})
-            if isinstance(summary_obj, dict):
-                summary_mapping = cast(dict[str, Any], summary_obj)
-                durations_obj = summary_mapping.get("durations_seconds")
-                durations = cast(dict[str, Any], durations_obj) if isinstance(durations_obj, dict) else {}
-                batch_items.append(
-                    {
-                        "batch_id": batch.batch_id,
-                        "documents": len(batch.documents),
-                        "bytes_estimate": batch.bytes_estimate,
-                        "pages_estimate": batch.pages_estimate,
-                        "status": summary_mapping.get("status"),
-                        "wall_seconds": durations.get("wall"),
-                        "throughput": summary_mapping.get("throughput"),
-                        "phase_seconds": summary_mapping.get("phase_seconds"),
-                        "ocr_client": summary_mapping.get("ocr_client"),
-                    }
-                )
-                batch_results_obj: object = summary_mapping.get("results", [])
-                if isinstance(batch_results_obj, list):
-                    batch_results = cast(list[Any], batch_results_obj)
-                    for item_obj in batch_results:
-                        if isinstance(item_obj, dict):
-                            results.append(cast(dict[str, Any], item_obj))
+            summary = batch_summary(response)
+            return summary, summary_results(summary)
 
-        summary = build_run_summary(
-            results=results,
+        def failed_stats_fn(batch_documents: list[DocumentInput], error: BaseException) -> list[dict[str, Any]]:
+            return failed_batch_stats(
+                storage=target_storage,
+                target=target,
+                documents=batch_documents,
+                config=config,
+                error=error,
+                phase="process_cloud_batch",
+                write=True,
+            )
+
+        def persist_summary_fn(summary: dict[str, Any]) -> None:
+            target_storage.write_json(target_storage.join(target, "_run_summary.json"), summary)
+
+        return await supervise_batches(
             source=source,
             target=target,
-            wall_seconds=asyncio.get_running_loop().time() - run_started,
+            policy=policy,
+            documents=active,
+            counts=counts,
+            run_batch_fn=run_batch_fn,
+            failed_stats_fn=failed_stats_fn,
+            persist_summary_fn=persist_summary_fn,
         )
-        summary["results"] = results
-        summary["batches"] = {"total": len(batches), "items": batch_items}
-        add_processing_throughput(summary, _processing_wall_seconds(batch_items))
-        await asyncio.to_thread(target_storage.write_json, target_storage.join(target, "_run_summary.json"), summary)
-        return summary
-
-    async def detect_layout(self, pages: list[Page]) -> dict[int, list[Region]]:
-        """Detect layout regions with the in-process layout engine."""
-        if self.layout_engine is None:
-            raise RuntimeError("OcrEngine.start() must be called before detecting layout")
-        return await self.layout_engine.detect(pages)
-
-    async def recognize_regions(
-        self,
-        regions: list[PreparedRegion],
-        config: OcrConfig,
-    ) -> list[RecognizedRegion]:
-        """Recognize prepared regions with the in-process vLLM OCR server."""
-        cfg = config
-        async with self._session(cfg) as session:
-            ocr_client = self._ocr_client(cfg, session)
-            return await ocr_client.recognize(regions)
 
     def stop(self) -> None:
         """Tear down the vLLM server and layout worker thread."""
@@ -301,24 +279,12 @@ class OcrEngine:
         )
 
 
-def _processing_wall_seconds(batch_items: list[dict[str, Any]]) -> float | None:
-    values = [item.get("wall_seconds") for item in batch_items]
-    seconds = [float(value) for value in values if isinstance(value, int | float)]
-    return sum(seconds) if seconds else None
-
-
 def _write_outputs_with_timing(storage: Storage, processed: ProcessedDoc, config: OcrConfig) -> None:
     """Write outputs and update in-memory stats with output-write timing."""
     started = time.perf_counter()
     write_outputs(storage, processed, config, write_stats=False)
     write_seconds = time.perf_counter() - started
-    durations_obj = processed.stats.get("durations_seconds")
-    if isinstance(durations_obj, dict):
-        durations = cast(dict[str, Any], durations_obj)
-        durations["write"] = write_seconds
-        total = durations.get("total")
-        if isinstance(total, int | float):
-            durations["total"] = float(total) + write_seconds
+    add_write_duration(processed.stats, write_seconds)
     storage.write_json(processed.output_paths.stats, processed.stats)
 
 

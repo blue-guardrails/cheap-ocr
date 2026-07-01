@@ -57,3 +57,6 @@ LAYOUT_BATCH_SIZE = int(os.environ.get("CHEAP_OCR_LAYOUT_BATCH_SIZE", "4"))
 # so later container starts skip the (slow) build.
 LAYOUT_BACKEND = os.environ.get("CHEAP_OCR_LAYOUT_BACKEND", "onnx")
 TRT_LAYOUT_CACHE = os.environ.get("CHEAP_OCR_TRT_LAYOUT_CACHE", "/root/.cache/vllm/trt_layout")
+TRT_BUILDER_OPT_LEVEL = int(
+    os.environ.get("CHEAP_OCR_TRT_BUILDER_OPT_LEVEL", os.environ.get("CHEAP_OCR_TRT_OPT_LEVEL", "1"))
+)

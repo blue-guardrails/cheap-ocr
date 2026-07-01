@@ -15,7 +15,7 @@ from typing import Any, Protocol
 
 from PIL import Image
 
-from cheap_ocr.config.env import LAYOUT_BACKEND, TRT_LAYOUT_CACHE
+from cheap_ocr.config.env import LAYOUT_BACKEND, TRT_BUILDER_OPT_LEVEL, TRT_LAYOUT_CACHE
 from cheap_ocr.config.workflow import WorkflowSettings
 from cheap_ocr.core.models import Page, Region
 
@@ -33,7 +33,10 @@ def _build_detector(settings: WorkflowSettings) -> _Detector:
 
             os.makedirs(TRT_LAYOUT_CACHE, exist_ok=True)
             providers = tensorrt_providers(
-                TRT_LAYOUT_CACHE, opt_batch=settings.layout_batch_size, max_batch=settings.layout_batch_size
+                TRT_LAYOUT_CACHE,
+                opt_batch=settings.layout_batch_size,
+                max_batch=settings.layout_batch_size,
+                opt_level=TRT_BUILDER_OPT_LEVEL,
             )
             return OnnxLayoutDetector(providers=providers, batch_size=settings.layout_batch_size)
         except Exception as exc:
@@ -62,12 +65,10 @@ class LayoutEngine:
         """Run one tiny forward pass to settle GPU memory / build the TRT engine before vLLM."""
         image = Image.new("RGB", (256, 256), color="white")
         page = Page(page_index=0, width=256, height=256, image=image)
-        try:
-            self._detector.detect_pages([page])
-        except Exception as exc:  # pragma: no cover - warmup is best-effort.
-            logger.warning("layout_warmup_failed error=%s: %s", type(exc).__name__, exc)
-        finally:
-            image.close()
+
+        self._detector.detect_pages([page])
+
+        image.close()
 
     async def detect(self, pages: list[Page]) -> dict[int, list[Region]]:
         """Detect layout regions for one document's rendered pages."""

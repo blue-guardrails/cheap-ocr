@@ -6,16 +6,14 @@ on one GPU), then serves many documents concurrently through the shared
 :class:`cheap_ocr.runtime.engine.OcrEngine`.
 """
 
+import asyncio
 import logging
-import time
-from dataclasses import asdict
-from typing import Any, cast
+from typing import Any
 
 import modal
 
 from cheap_ocr.config import OcrConfig
-from cheap_ocr.core.models import DocumentInput, PagePayload, PdfInput, PreparedRegion, RecognizedRegion, Region
-from cheap_ocr.documents.transport import payloads_to_pages
+from cheap_ocr.core.models import DocumentInput, PdfInput
 from cheap_ocr.integrations.modal.runtime import (
     CALL_TIMEOUT,
     CPU_CORES,
@@ -31,17 +29,10 @@ from cheap_ocr.integrations.modal.runtime import (
     vllm_cache_vol,
 )
 from cheap_ocr.observability.logging import configure_logging
-from cheap_ocr.output.persistence import output_paths_for_document
-from cheap_ocr.output.stats import add_processing_throughput, build_failed_stats, build_run_summary
 from cheap_ocr.runtime.engine import OcrEngine
 from cheap_ocr.storage import resolve_storage
-from cheap_ocr.workflow.planning import (
-    BatchPolicy,
-    DocumentBatch,
-    active_documents,
-    plan_document_batches,
-    select_active_documents,
-)
+from cheap_ocr.workflow.planning import BatchPolicy, DocumentBatch, active_documents, select_active_documents
+from cheap_ocr.workflow.supervisor import batch_summary, failed_batch_stats, summary_results, supervise_batches
 
 logger = logging.getLogger(__name__)
 
@@ -69,25 +60,6 @@ class GpuWorker:
         configure_logging()
         self.engine = OcrEngine()
         self.engine.start()
-
-    @modal.method()
-    async def detect_layout(self, page_payloads: list[PagePayload]) -> dict[int, list[Region]]:
-        """Run the layout detector for rendered pages sent by the local controller."""
-        pages = payloads_to_pages(page_payloads)
-        try:
-            return await self.engine.detect_layout(pages)
-        finally:
-            for page in pages:
-                page.image.close()
-
-    @modal.method()
-    async def recognize_regions(
-        self,
-        regions: list[PreparedRegion],
-        config: OcrConfig,
-    ) -> list[RecognizedRegion]:
-        """Run GLM-OCR for prepared region crops sent by the local controller."""
-        return await self.engine.recognize_regions(regions, config)
 
     @modal.method()
     async def process_pdfs(
@@ -135,18 +107,6 @@ class GpuWorker:
             write_outputs_in_worker=write_outputs_in_worker,
             return_outputs=return_outputs,
         )
-
-    @modal.method()
-    async def process_cloud(
-        self,
-        source: str,
-        target: str,
-        config: OcrConfig,
-        limit: int | None = None,
-        batch_policy: BatchPolicy | None = None,
-    ) -> dict[str, Any]:
-        """Process PDFs from cloud storage and write outputs back to cloud storage."""
-        return await self.engine.process_cloud(source, target, config, limit, batch_policy)
 
     @modal.exit()
     def stop(self) -> None:
@@ -198,7 +158,7 @@ class StorageWorker:
         storage.write_json(storage.join(target, "_run_summary.json"), summary)
 
     @modal.method()
-    def process_cloud_batches(
+    def run_detached(
         self,
         source: str,
         target: str,
@@ -206,162 +166,63 @@ class StorageWorker:
         limit: int | None = None,
         batch_policy: BatchPolicy | None = None,
     ) -> dict[str, Any]:
-        """Non-preemptible CPU supervisor for cloud-source/cloud-target GPU batches."""
+        """Non-preemptible CPU supervisor that pulls cloud batches to GPU workers.
+
+        Lives on a cheap, non-preemptible container so the run survives GPU
+        preemption: each batch is a separate ``process_cloud_batch`` call on a
+        fresh GPU container, and a preempted batch is retried (re-filtering the
+        target first so finished documents are not redone).
+        """
         policy = batch_policy or BatchPolicy()
         source_storage = resolve_storage(source)
         target_storage = resolve_storage(target)
         documents = source_storage.list_pdfs(source)
         active, counts = select_active_documents(target_storage, target, documents, config, limit)
-        batches = plan_document_batches(active, policy)
-        logger.info(
-            "cloud_batch_supervisor_start total_documents=%d pending_documents=%d completed_documents=%d "
-            "remaining_pending_documents=%d batches=%d batch_policy=%s",
-            counts.get("total_documents", 0),
-            counts.get("pending_documents", 0),
-            counts.get("completed_documents", 0),
-            counts.get("remaining_pending_documents", 0),
-            len(batches),
-            asdict(policy),
-        )
-        started = time.perf_counter()
         gpu_worker = GpuWorker()
-        results_by_input_id: dict[str, dict[str, Any]] = {}
-        batch_items: list[dict[str, Any]] = []
 
-        for batch in batches:
-            logger.info(
-                "cloud_batch_start batch_id=%s documents=%d bytes_estimate=%s pages_estimate=%s",
+        async def run_batch_fn(
+            batch_documents: list[DocumentInput], batch: DocumentBatch
+        ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+            response = await asyncio.to_thread(
+                gpu_worker.process_cloud_batch.remote,
+                batch_documents,
+                source,
+                target,
+                config,
                 batch.batch_id,
-                len(batch.documents),
-                batch.bytes_estimate,
-                batch.pages_estimate,
+                True,
+                False,
             )
-            pending = batch.documents
-            for attempt in range(policy.retries + 1):
-                # The initial run was already filtered once for the whole target.
-                # Re-list the target only after a failed/preempted attempt so a
-                # retry does not redo documents whose stats marker was written.
-                if attempt > 0:
-                    pending = active_documents(target_storage, target, pending, config, None)
-                    if not pending:
-                        batch_items.append(_supervisor_batch_item(batch, "skipped", None))
-                        break
-                try:
-                    response = gpu_worker.process_cloud_batch.remote(
-                        pending,
-                        source,
-                        target,
-                        config,
-                        batch.batch_id,
-                        True,
-                        False,
-                    )
-                    batch_summary = _response_summary(response)
-                    for stats in _summary_results(batch_summary):
-                        input_id = stats.get("input_id")
-                        if isinstance(input_id, str):
-                            results_by_input_id[input_id] = stats
-                    batch_items.append(_supervisor_batch_item(batch, "completed", batch_summary))
-                    logger.info("cloud_batch_completed batch_id=%s attempt=%d", batch.batch_id, attempt + 1)
-                    break
-                except Exception as exc:
-                    if attempt >= policy.retries:
-                        failed = _failed_batch_stats(target_storage, target, pending, config, exc)
-                        for stats in failed:
-                            input_id = stats.get("input_id")
-                            if isinstance(input_id, str):
-                                results_by_input_id[input_id] = stats
-                        batch_items.append(_supervisor_batch_item(batch, "failed", None, exc))
-                        logger.exception("cloud_batch_failed batch_id=%s attempts=%d", batch.batch_id, attempt + 1)
-                        break
-                    delay = policy.retry_backoff_seconds * (2**attempt)
-                    logger.warning(
-                        "cloud_batch_retrying batch_id=%s attempt=%d retries=%d delay_seconds=%.1f error=%s: %s",
-                        batch.batch_id,
-                        attempt + 1,
-                        policy.retries,
-                        delay,
-                        type(exc).__name__,
-                        exc,
-                    )
-                    time.sleep(delay)
+            summary = batch_summary(response)
+            return summary, summary_results(summary)
 
-        results = list(results_by_input_id.values())
-        summary = build_run_summary(
-            results=results,
-            source=source,
-            target=target,
-            wall_seconds=time.perf_counter() - started,
+        def failed_stats_fn(batch_documents: list[DocumentInput], error: BaseException) -> list[dict[str, Any]]:
+            return failed_batch_stats(
+                storage=target_storage,
+                target=target,
+                documents=batch_documents,
+                config=config,
+                error=error,
+                phase="modal_cloud_batch",
+                write=True,
+            )
+
+        def persist_summary_fn(summary: dict[str, Any]) -> None:
+            target_storage.write_json(target_storage.join(target, "_run_summary.json"), summary)
+
+        def refilter_fn(batch_documents: list[DocumentInput]) -> list[DocumentInput]:
+            return active_documents(target_storage, target, batch_documents, config, None)
+
+        return asyncio.run(
+            supervise_batches(
+                source=source,
+                target=target,
+                policy=policy,
+                documents=active,
+                counts=counts,
+                run_batch_fn=run_batch_fn,
+                failed_stats_fn=failed_stats_fn,
+                persist_summary_fn=persist_summary_fn,
+                refilter_fn=refilter_fn,
+            )
         )
-        summary["results"] = results
-        summary["batches"] = {"total": len(batches), "policy": asdict(policy), "items": batch_items}
-        add_processing_throughput(summary, _processing_wall_seconds(batch_items))
-        target_storage.write_json(target_storage.join(target, "_run_summary.json"), summary)
-        logger.info(
-            "cloud_batch_supervisor_completed documents=%s pages=%s wall_seconds=%.3f",
-            summary.get("documents"),
-            summary.get("pages"),
-            summary["durations_seconds"]["wall"],
-        )
-        return summary
-
-
-def _response_summary(response: dict[str, Any]) -> dict[str, Any]:
-    summary_obj: object = response.get("summary", {})
-    return cast(dict[str, Any], summary_obj) if isinstance(summary_obj, dict) else {}
-
-
-def _summary_results(summary: dict[str, Any]) -> list[dict[str, Any]]:
-    results_obj: object = summary.get("results", [])
-    if not isinstance(results_obj, list):
-        return []
-    return [cast(dict[str, Any], item) for item in cast(list[Any], results_obj) if isinstance(item, dict)]
-
-
-def _failed_batch_stats(
-    target_storage: Any,
-    target: str,
-    documents: list[DocumentInput],
-    config: OcrConfig,
-    error: BaseException,
-) -> list[dict[str, Any]]:
-    stats: list[dict[str, Any]] = []
-    for document in documents:
-        output_paths = output_paths_for_document(target_storage, target, document, config)
-        item = build_failed_stats(
-            document=document,
-            output_paths=output_paths,
-            phase="modal_cloud_batch",
-            error=error,
-            total_seconds=0.0,
-        )
-        stats.append(item)
-        target_storage.write_json(output_paths.stats, item)
-    return stats
-
-
-def _processing_wall_seconds(batch_items: list[dict[str, Any]]) -> float | None:
-    values = [item.get("wall_seconds") for item in batch_items]
-    seconds = [float(value) for value in values if isinstance(value, int | float)]
-    return sum(seconds) if seconds else None
-
-
-def _supervisor_batch_item(
-    batch: DocumentBatch,
-    status: str,
-    summary: dict[str, Any] | None,
-    error: BaseException | None = None,
-) -> dict[str, Any]:
-    durations = summary.get("durations_seconds", {}) if summary is not None else {}
-    return {
-        "batch_id": batch.batch_id,
-        "documents": len(batch.documents),
-        "bytes_estimate": batch.bytes_estimate,
-        "pages_estimate": batch.pages_estimate,
-        "status": status,
-        "wall_seconds": durations.get("wall") if isinstance(durations, dict) else None,
-        "throughput": summary.get("throughput") if summary is not None else None,
-        "phase_seconds": summary.get("phase_seconds") if summary is not None else None,
-        "ocr_client": summary.get("ocr_client") if summary is not None else None,
-        "error": f"{type(error).__name__}: {error}" if error is not None else None,
-    }

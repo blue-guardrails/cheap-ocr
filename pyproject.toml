@@ -12,6 +12,7 @@ dependencies = [
     "opencv-python-headless>=4.10.0",
     "pillow>=10.0.0",
     "pypdfium2>=4.30.0",
+    "typer>=0.12.0",
 ]
 
 [project.optional-dependencies]
@@ -34,7 +35,6 @@ trt = [
     "tensorrt>=10.0.0,<11 ; sys_platform == 'linux'",
 ]
 modal = ["modal>=1.5.0"]
-runpod = ["runpod>=1.6.0"]
 azure = [
     "adlfs>=2026.5.0",
     "azure-identity>=1.25.3",
@@ -58,7 +58,7 @@ dev = [
 ]
 
 [project.scripts]
-cheap-ocr = "cheap_ocr.cli:main"
+cheap-ocr = "cheap_ocr.cli.app:main"
 
 [build-system]
 requires = ["hatchling>=1.30.1"]
@@ -82,6 +82,7 @@ select = [
     "C4",  # flake8-comprehensions
     "UP",  # pyupgrade
     "D",   # docstrings
+    "TID", # flake8-tidy-imports
 ]
 ignore = [
     "D100", # Ok to not have docstring for public modules
@@ -89,6 +90,11 @@ ignore = [
     "D401", # First line of docstring in imperative mode
 ]
 isort = { combine-as-imports = true, known-first-party = ["cheap_ocr"] }
+
+[tool.ruff.lint.flake8-tidy-imports]
+# Always import via the full package path (e.g. `from cheap_ocr.config import ...`)
+# rather than relative imports (`from .config import ...`).
+ban-relative-imports = "all"
 
 [tool.ruff.lint.pydocstyle]
 convention = "google"

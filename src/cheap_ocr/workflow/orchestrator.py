@@ -30,11 +30,14 @@ from cheap_ocr.documents.regions import prepare_regions
 from cheap_ocr.output.formatter import format_document
 from cheap_ocr.output.persistence import is_document_complete, output_paths_for_document
 from cheap_ocr.output.stats import (
+    PHASE_SPANS_KEY,
+    aggregate_phase_seconds,
     aggregate_region_usage,
     build_failed_stats,
     build_run_summary,
     build_skipped_stats,
     build_success_stats,
+    public_stats,
 )
 from cheap_ocr.storage.base import Storage
 
@@ -114,14 +117,15 @@ class SingleGpuOrchestrator:
         )
         semaphore = asyncio.Semaphore(max(1, int(self.config.max_inflight_pdfs)))
         processed = await asyncio.gather(
-            *(self._run_one(document, output_paths, semaphore, sink) for document, output_paths in active)
+            *(self._run_one(document, output_paths, semaphore, sink, run_started) for document, output_paths in active)
         )
-        stats.extend(item.stats for item in processed)
+        raw_stats = [item.stats for item in processed]
+        stats.extend(public_stats(item) for item in raw_stats)
 
         wall_seconds = time.perf_counter() - run_started
         summary = build_run_summary(results=stats, source=self.source, target=self.target, wall_seconds=wall_seconds)
         summary["results"] = stats
-        summary["phase_seconds"] = _aggregate_phase_seconds(stats)
+        summary["phase_seconds"] = aggregate_phase_seconds(raw_stats, wall_seconds)
         summary["ocr_client"] = _ocr_client_metrics(self.ocr_client)
         logger.info(
             "batch_documents_completed batch_id=%s documents=%s pages=%s regions=%s tokens=%s "
@@ -142,8 +146,10 @@ class SingleGpuOrchestrator:
         output_paths: OutputPaths,
         semaphore: asyncio.Semaphore,
         sink: Sink,
+        batch_started: float,
     ) -> ProcessedDoc:
         started = time.perf_counter()
+        phase_spans: list[dict[str, float | str]] = []
         phase = "wait_inflight_slot"
         wait_seconds = 0.0
         read_seconds = 0.0
@@ -199,6 +205,12 @@ class SingleGpuOrchestrator:
             all_regions: list[RecognizedRegion] = [*recognized_regions, *skipped_regions]
             json_result, markdown_result = await format_document(page_count, all_regions, self.workflow_settings)
             formatted = time.perf_counter()
+            _add_phase_span(phase_spans, "read", acquired, read_done, batch_started)
+            _add_phase_span(phase_spans, "render", read_done, rendered, batch_started)
+            _add_phase_span(phase_spans, "layout", rendered, layout_done, batch_started)
+            _add_phase_span(phase_spans, "crop", layout_done, prepared, batch_started)
+            _add_phase_span(phase_spans, "ocr", prepared, ocr_done, batch_started)
+            _add_phase_span(phase_spans, "format", ocr_done, formatted, batch_started)
 
             result = self._result_payload(
                 filename=document.filename,
@@ -250,7 +262,11 @@ class SingleGpuOrchestrator:
                 stats["durations_seconds"].get("ocr") or 0.0,
             )
             processed = ProcessedDoc(document=document, output_paths=output_paths, stats=stats, result=result)
+            sink_started = time.perf_counter()
             await sink(processed)
+            sink_done = time.perf_counter()
+            _add_phase_span(phase_spans, "write", sink_started, sink_done, batch_started)
+            stats[PHASE_SPANS_KEY] = phase_spans
             return processed
         except Exception as exc:
             stats = build_failed_stats(
@@ -399,38 +415,12 @@ def _timing_value(timing: Mapping[str, Any], key: str, default: float | None) ->
     return default
 
 
-def _aggregate_phase_seconds(results: list[dict[str, Any]]) -> dict[str, Any]:
-    keys = [
-        "wait",
-        "read",
-        "render",
-        "render_queue",
-        "render_exec",
-        "layout",
-        "layout_queue",
-        "layout_exec",
-        "prepare",
-        "ocr",
-        "format",
-        "write",
-        "total",
-    ]
-    totals = dict.fromkeys(keys, 0.0)
-    counts = dict.fromkeys(keys, 0)
-    for result in results:
-        if result.get("status") != "succeeded":
-            continue
-        durations = result.get("durations_seconds")
-        if not isinstance(durations, dict):
-            continue
-        duration_map = cast(Mapping[str, Any], durations)
-        for key in keys:
-            value = duration_map.get(key)
-            if isinstance(value, int | float):
-                totals[key] += float(value)
-                counts[key] += 1
-    means = {key: totals[key] / counts[key] for key in keys if counts[key] > 0}
-    return {"document_sum": totals, "document_mean": means, "counts": counts}
+def _add_phase_span(
+    spans: list[dict[str, float | str]], phase: str, started: float, finished: float, batch_started: float
+) -> None:
+    if finished <= started:
+        return
+    spans.append({"phase": phase, "start": started - batch_started, "end": finished - batch_started})
 
 
 def _ocr_client_metrics(ocr_client: OcrService) -> dict[str, Any]:
