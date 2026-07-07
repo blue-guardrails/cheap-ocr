@@ -27,26 +27,30 @@ We use 100 PDF documents from the [European Medicines Agency](https://www.ema.eu
 | Bare-metal deployment | Runs on any machine with an NVIDIA GPU. |
 
 
-## Use on Modal (easiest, scroll down for bare metal use)
+## Use on Modal (easiest, no local GPU required)
 
-Install `cheap-ocr` and log into Modal or register a new account.
+Log into Modal or register a new account. If you are already logged in, skip this step.
 
 ```bash
-uv install cheap-ocr[modal,gpu]
-modal login
+uvx --python 3.12 modal login
 ```
 
-Provide a source folder with PDFs and a target folder where you want to store the outputs.
-Use the `--limit` parameter to limit the number of PDFs to process.
+Then run `cheap-ocr` directly with `uvx`; no project files or persistent install are needed. The local command only needs the `modal` extra. The GPU stack is installed in the remote Modal image.
 
 ```bash
 # run with local files
 # startup takes a few minutes because models need to be loaded and CUDA graphs compiled
-uv run cheap-ocr modal --source input_folder/with_pdfs/ --target output_folder/for_results/
+# use --limit 1 for a smoke test; omit it to process all incomplete PDFs
+uvx --python 3.12 --from 'cheap-ocr[modal]' cheap-ocr modal \
+  --source input_folder/with_pdfs/ \
+  --target output_folder/for_results/ \
+  --limit 1
 
-# to run cloud storage to cloud cloud storage, install cheap-ocr[s3,azure,gcs]
-# in this setup, you can detach from the process
-uv run cheap-ocr modal --source "s3://in" --target "s3://out" --detach
+# cloud storage to cloud storage can detach from the process
+uvx --python 3.12 --from 'cheap-ocr[modal]' cheap-ocr modal \
+  --source "s3://in" \
+  --target "s3://out" \
+  --detach
 ```
 
 ## Use on bare metal GPU
@@ -222,36 +226,6 @@ make types         # Pyright, including the Modal extra
 make unit          # GPU-free test suite
 make check         # lint, formatting, types, and tests
 ```
-
-GitHub Actions workflows:
-
-- `.github/workflows/ci.yml` runs lint, formatting, type checks, and tests on pull requests and pushes to `main`. Tests run on Python 3.12, 3.13, and 3.14.
-- `.github/workflows/zizmor.yml` runs `zizmor` against the GitHub Actions workflows and uploads results to GitHub code scanning.
-- `.github/workflows/pypi_release.yml` builds and publishes releases to PyPI using trusted publishing when a `v*` tag is pushed.
-
-All workflow actions are pinned to full commit SHAs. When updating actions, use the newest available action version and update both the SHA and the version comment.
-
-### Release flow
-
-Releases are published from tags through PyPI trusted publishing; no PyPI token is stored in GitHub.
-
-One-time setup:
-
-1. Create a GitHub environment named `pypi`.
-2. Configure a PyPI trusted publisher for this repository with workflow `.github/workflows/pypi_release.yml` and environment `pypi`.
-
-To publish a release:
-
-1. Ensure `main` is green.
-2. Choose the version, e.g. `1.2.3`.
-3. Create and push a matching tag:
-
-   ```bash
-   git tag v1.2.3
-   git push origin v1.2.3
-   ```
-
-The release workflow strips the leading `v`, updates the package version for the build, builds the wheel and source distribution, smoke-tests both artifacts, and publishes them with `uv publish --trusted-publishing always`.
 
 ## Acknowledgements
 
