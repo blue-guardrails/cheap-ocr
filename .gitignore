@@ -24,3 +24,8 @@ examples/input/*.pdf
 
 # OS
 .DS_Store
+
+# Benchmark inputs/outputs (large PDFs + logs; never ship these)
+bench/
+out/
+glmocr-bench/

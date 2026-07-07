@@ -1,18 +1,33 @@
-.PHONY: install check format lint typecheck build-image
+.PHONY: install fix format format-check lint types typecheck unit test quality check build-image
 
-install:  ## Install the package with dev tooling (CPU; add [gpu,trt] on a GPU box).
-	uv sync
+install:  ## Install the package with dev tooling from uv.lock (CPU; add extras on a GPU box).
+	uv sync --frozen --group dev
 
-format:  ## Auto-format the code.
-	uv run ruff format src
+format:  ## Auto-format imports and code.
+	uv run --frozen ruff check --fix --select I .
+	uv run --frozen ruff format .
 
-lint:  ## Lint with autofix.
-	uv run ruff check --fix src
+fix: format  ## Alias for auto-formatting and import fixes.
 
-typecheck:  ## Strict type checking.
-	uv run pyright
+format-check:  ## Verify formatting without mutating the tree.
+	uv run --frozen ruff format --check .
 
-check: format lint typecheck  ## Run formatting, lint (with fix), then typecheck.
+lint:  ## Run Ruff lint checks.
+	uv run --frozen ruff check .
+
+types:  ## Run Pyright type checks.
+	uv run --frozen --extra modal pyright
+
+typecheck: types  ## Backwards-compatible alias.
+
+unit:  ## Run the (GPU-free) test suite.
+	uv run --frozen pytest -q
+
+test: unit
+
+quality: lint format-check types
+
+check: quality test  ## CI-safe: verify lint, formatting, types, and tests.
 
 build-image:  ## Build the GPU Docker image.
 	docker build -t cheap-ocr .

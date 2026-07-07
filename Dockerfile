@@ -1,5 +1,4 @@
 # cheap-ocr GPU image for bare-metal/SSH GPU boxes.
-# Carries the exact pinned CUDA + vLLM + TensorRT stack so users never fight wheels.
 #
 #   docker build -t cheap-ocr .
 #   docker run --gpus all -v ~/.cache/huggingface:/root/.cache/huggingface \
@@ -15,18 +14,16 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 COPY --from=ghcr.io/astral-sh/uv:latest /uv /uvx /bin/
 
 ENV VIRTUAL_ENV=/opt/venv \
+    UV_PROJECT_ENVIRONMENT=/opt/venv \
     PATH=/opt/venv/bin:$PATH
 RUN uv venv --python 3.12 /opt/venv
 
 WORKDIR /app
-COPY pyproject.toml constraints.txt README.md ./
+COPY pyproject.toml uv.lock README.md ./
 COPY src ./src
 
-# Install the GPU stack + cloud storage backends, pinned via constraints.
-RUN uv pip install -c constraints.txt ".[gpu,trt,azure,s3,gcs]"
-
-# No ld.so.conf / LD_LIBRARY_PATH wiring needed: cheap-ocr preloads the CUDA +
-# TensorRT shared libs from the pip wheels at startup (layout/backends/onnx_trt.py).
+# Install the GPU stack + cloud storage backends from the checked-in uv lockfile.
+RUN uv sync --frozen --no-dev --extra gpu --extra trt --extra azure --extra s3 --extra gcs
 
 ENV HF_XET_HIGH_PERFORMANCE=1 \
     PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \

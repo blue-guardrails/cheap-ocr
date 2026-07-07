@@ -1,11 +1,27 @@
+[build-system]
+requires = ["uv_build>=0.11.0,<0.12.0"]
+build-backend = "uv_build"
+
 [project]
 name = "cheap-ocr"
 version = "0.1.0"
 description = "Cheap, fast single-GPU PDF OCR (PP-DocLayoutV3 + GLM-OCR via vLLM)"
 readme = "README.md"
-requires-python = ">=3.12"
-license = { text = "Apache-2.0" }
-authors = [{ name = "cheap-ocr contributors" }]
+requires-python = ">=3.12,<3.15"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+authors = [
+    { name = "Mathis Lucka" },
+    { name = "Miriam Kümmel" },
+]
+maintainers = [
+    { name = "Blue Guardrails", email = "info@blueguardrails.com" },
+]
+classifiers = [
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+]
 dependencies = [
     "aiohttp>=3.13.0",
     "numpy>=1.26.0",
@@ -49,28 +65,41 @@ gcs = [
     "fsspec>=2026.6.0",
     "gcsfs>=2026.6.0",
 ]
-pymupdf = ["pymupdf>=1.27.2.3"]
 
 [dependency-groups]
 dev = [
     "pyright>=1.1.410",
+    "pytest>=8.0.0",
+    "pytest-asyncio>=0.25.0",
     "ruff>=0.15.17",
 ]
 
 [project.scripts]
-cheap-ocr = "cheap_ocr.cli.app:main"
+cheap-ocr = "cheap_ocr.cli:main"
 
-[build-system]
-requires = ["hatchling>=1.30.1"]
-build-backend = "hatchling.build"
+[project.urls]
+Documentation = "https://github.com/blue-guardrails/cheap-ocr#readme"
+Repository = "https://github.com/blue-guardrails/cheap-ocr"
 
-[tool.hatch.build.targets.wheel]
-packages = ["src/cheap_ocr"]
+[tool.uv.build-backend]
+module-name = "cheap_ocr"
+module-root = "src"
+
+# TensorRT/CUDA wheels used by the GPU extras live on NVIDIA's package index.
+[[tool.uv.index]]
+name = "nvidia"
+url = "https://pypi.nvidia.com/"
 
 [tool.ruff]
 line-length = 120
 target-version = "py312"
-include = ["pyproject.toml", "src/**/*.py"]
+include = ["pyproject.toml", "src/**/*.py", "tests/**/*.py"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+# Make `from tests.conftest import ...` work under the bare `pytest` script too.
+pythonpath = ["."]
 
 [tool.ruff.lint]
 select = [
@@ -91,6 +120,9 @@ ignore = [
 ]
 isort = { combine-as-imports = true, known-first-party = ["cheap_ocr"] }
 
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["D"]
+
 [tool.ruff.lint.flake8-tidy-imports]
 # Always import via the full package path (e.g. `from cheap_ocr.config import ...`)
 # rather than relative imports (`from .config import ...`).
@@ -100,8 +132,8 @@ ban-relative-imports = "all"
 convention = "google"
 
 [tool.pyright]
-include = ["src"]
-exclude = ["**/__pycache__"]
+include = ["src/cheap_ocr"]
+exclude = ["**/__pycache__", ".venv", "build", "dist"]
 venvPath = "."
 venv = ".venv"
 pythonVersion = "3.12"
