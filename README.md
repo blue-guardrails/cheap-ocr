@@ -1,6 +1,8 @@
 # cheap-ocr
 
-`cheap-ocr` was born from the need to OCR a large corpus of PDF documents with complex layouts quickly and at low cost. It converts PDF documents to markdown and json, including documents with complex layouts and tables. It uses  `pp-doclayout-v3` for layout detection and GLM-OCR to recognize text. The throughput is 20 pages per second on our internal benchmarks. It runs on a single L40S GPU (or similar).
+`cheap-ocr` was born from the need to OCR a large corpus of PDF documents with complex layouts quickly and at low cost. It converts PDF documents to markdown and json, including documents with complex layouts and tables. It uses  `pp-doclayout-v3` for layout detection and GLM-OCR to recognize text. We measured throughput at more than 14 pages per second on our benchmark. For other datasets, we reached up to 20 pages per second. It runs on a single L40S GPU (or similar).
+
+Read [our blog](https://blueguardrails.com/en/blog/high-throughput-vlm-ocr) to learn all about the optimizations that we apply.
 
 <img src="assets/readme-example.png" alt="A PDF page with cheap-ocr layout bounding boxes next to the rendered Markdown output." width="900">
 
